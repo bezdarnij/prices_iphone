@@ -1,5 +1,5 @@
 import os, re, io, sys, json, time, asyncio, sqlite3, threading, requests
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from bs4 import BeautifulSoup
 
@@ -36,10 +36,10 @@ API = "https://api.telegram.org/bot" + TOKEN + "/"
 NUM = re.compile(r"\d[\d\s.,]{2,}\d")
 SM = re.compile(r"^\s*[—–-]\s*(.+)$")
 LN = re.compile(r"^\s*(\S+)\s+(.+?)\s*\(([^)]*)\)\s*[—–-]\s*(.+)$")
-KB = [["/chart 256", "/chart 512"], ["/now 256", "/now 512"], ["/now", "/last"], ["/now airpods", "/chart airpods"]]
+KB = [["/chart 256", "/chart 512"], ["/analyze 256", "/analyze 512"], ["/now 256", "/now 512"], ["/now", "/last"], ["/now airpods", "/analyze airpods"]]
 MK = json.dumps({"keyboard": KB, "resize_keyboard": True})
-CMDS = json.dumps([{"command": "now", "description": "Актуальный прайс"}, {"command": "last", "description": "Последние изменения"}, {"command": "stats", "description": "Сейчас/мин/макс"}, {"command": "chart", "description": "График (нужен фильтр)"}])
-HELP = "/now [фильтр] - актуальный прайс, от дешёвых к дорогим, с изменением\n/last [фильтр] - последние 10 изменений\n/stats [фильтр] - сейчас/мин/макс по каждому варианту\n/chart фильтр - график, по линии на вариант\n\nФильтр - слова через пробел: 256, 512, silver, deep blue, cosmic orange.\nНапример: /chart 256 silver esim\nAirPods Pro 3: /now airpods, /chart airpods"
+CMDS = json.dumps([{"command": "now", "description": "Актуальный прайс"}, {"command": "last", "description": "Последние изменения"}, {"command": "stats", "description": "Сейчас/мин/макс"}, {"command": "chart", "description": "График (нужен фильтр)"}, {"command": "analyze", "description": "Аналитика цен"}, {"command": "export", "description": "Выгрузка в CSV"}])
+HELP = "/now [фильтр] - актуальный прайс, от дешёвых к дорогим, с изменением\n/last [фильтр] - последние 10 изменений\n/stats [фильтр] - сейчас/мин/макс по каждому варианту\n/chart фильтр - график, по линии на вариант\n/analyze [фильтр] - мин/макс/среднее, тренд, когда меняют цену\n/export [фильтр] - выгрузка CSV\n\nФильтр - слова через пробел: 256, 512, silver, deep blue, cosmic orange.\nНапример: /chart 256 silver esim\nAirPods Pro 3: /now airpods, /chart airpods"
 
 
 def db():
@@ -393,6 +393,115 @@ def c_chart(args):
     return b.getvalue()
 
 
+DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+
+
+def pct(a, b):
+    return "{:+.1f}%".format((a - b) * 100 / b)
+
+
+def c_analyze(args):
+    r = get(args)
+    if not r:
+        return "Данных нет"
+    ks, g = groups(r)
+    end = datetime.now(timezone.utc)
+    msk = timezone(timedelta(hours=3))
+    t = ""
+    ev = []
+    ups = 0
+    downs = 0
+    upsum = 0
+    dnsum = 0
+    first = None
+    for i in range(len(ks)):
+        q = g[ks[i]]
+        ts = []
+        ps = []
+        for j in range(len(q)):
+            ts.append(datetime.fromisoformat(q[j][0]))
+            ps.append(q[j][1])
+        if first is None or ts[0] < first:
+            first = ts[0]
+        lo = 0
+        hi = 0
+        for j in range(len(ps)):
+            if ps[j] < ps[lo]:
+                lo = j
+            if ps[j] > ps[hi]:
+                hi = j
+        num = 0
+        tot = 0
+        for j in range(len(ps)):
+            nxt = end
+            if j + 1 < len(ps):
+                nxt = ts[j + 1]
+            sec = (nxt - ts[j]).total_seconds()
+            num += ps[j] * sec
+            tot += sec
+        avg = ps[-1]
+        if tot > 0:
+            avg = int(num / tot)
+        for j in range(1, len(ps)):
+            d = ps[j] - ps[j - 1]
+            ev.append(ts[j].astimezone(msk))
+            if d > 0:
+                ups += 1
+                upsum += d
+            if d < 0:
+                downs += 1
+                dnsum += d
+        cur = ps[-1]
+        t += ks[i] + "\n"
+        t += "  сейчас " + fmt(cur) + ", ср " + fmt(avg) + " (" + pct(cur, avg) + ")\n"
+        t += "  мин " + fmt(ps[lo]) + " (" + ts[lo].astimezone(msk).strftime("%d.%m") + "), макс " + fmt(ps[hi]) + " (" + ts[hi].astimezone(msk).strftime("%d.%m") + ")\n"
+        wk = end - timedelta(days=7)
+        if ts[0] <= wk:
+            old = ps[0]
+            for j in range(len(ps)):
+                if ts[j] <= wk:
+                    old = ps[j]
+            t += "  за 7 дн: " + sg(cur - old) + " (" + pct(cur, old) + ")\n"
+    n = ups + downs
+    days = (end - first).days
+    t += "\nНаблюдаю " + str(days) + " дн., правок цены: " + str(n)
+    if n:
+        t += " (вверх " + str(ups) + ", вниз " + str(downs) + ")"
+    t += "\n"
+    if ups:
+        t += "Средний рост за правку: " + fmt(upsum // ups) + "\n"
+    if downs:
+        t += "Среднее снижение за правку: " + fmt(dnsum // downs) + "\n"
+    if n < 8 or days < 7:
+        t += "\nДанных пока мало, закономерности ненадёжны. Нужно хотя бы пара недель."
+    else:
+        wd = [0, 0, 0, 0, 0, 0, 0]
+        hr = {}
+        for i in range(len(ev)):
+            wd[ev[i].weekday()] += 1
+            h = ev[i].hour
+            hr[h] = hr.get(h, 0) + 1
+        idx = [0, 1, 2, 3, 4, 5, 6]
+        idx.sort(key=lambda k: -wd[k])
+        t += "\nЧаще всего цены меняют: " + DAYS[idx[0]] + " (" + str(wd[idx[0]]) + "), " + DAYS[idx[1]] + " (" + str(wd[idx[1]]) + ")"
+        hs = list(hr.keys())
+        hs.sort(key=lambda k: -hr[k])
+        t += "\nЧаще всего около " + str(hs[0]) + ":00 МСК"
+        t += "\nВремя по моменту обнаружения, возможна погрешность в 10-20 минут."
+    t += "\nЭто статистика собранных данных, а не прогноз."
+    return t[:4000]
+
+
+def c_export(args):
+    r = get(args)
+    if not r:
+        return "Данных нет"
+    t = "time_utc,variant,price\n"
+    for i in range(len(r)):
+        t += r[i][0] + "," + r[i][1] + "," + str(r[i][2]) + "\n"
+    return ("prices.csv", t.encode("utf-8"))
+
+
 def run_cmd(cmd, args):
     if cmd == "/now":
         return c_now(args)
@@ -400,6 +509,10 @@ def run_cmd(cmd, args):
         return c_last(args)
     if cmd == "/stats":
         return c_stats(args)
+    if cmd == "/analyze":
+        return c_analyze(args)
+    if cmd == "/export":
+        return c_export(args)
     if cmd == "/chart":
         return c_chart(args)
     return HELP
@@ -419,7 +532,17 @@ def api(m, **kw):
 
 
 def send(chat, out):
-    if isinstance(out, bytes):
+    if isinstance(out, tuple):
+        for i in range(3):
+            try:
+                r = requests.post(API + "sendDocument", data={"chat_id": chat}, files={"document": out}, timeout=60).json()
+                if not r.get("ok"):
+                    print("doc error:", r.get("description"))
+                return
+            except Exception as e:
+                print("doc fail:", type(e).__name__)
+                time.sleep(5 * (i + 1))
+    elif isinstance(out, bytes):
         for i in range(3):
             try:
                 r = requests.post(API + "sendPhoto", data={"chat_id": chat, "reply_markup": MK}, files={"photo": ("c.png", out)}, timeout=60).json()
@@ -467,7 +590,7 @@ def once():
         except Exception as e:
             print("command failed:", parts[0], type(e).__name__, str(e)[:120])
             out = "Ошибка при выполнении команды"
-        print("command:", parts[0], "->", "photo" if isinstance(out, bytes) else "text")
+        print("command:", parts[0], "->", "file" if isinstance(out, (bytes, tuple)) else "text")
         send(m["chat"]["id"], out)
         ans += 1
     meta_set("off", str(off))
@@ -498,7 +621,9 @@ def run_bot():
             return
         parts = u.message.text.split()
         out = await asyncio.to_thread(run_cmd, parts[0].split("@")[0].lower(), parts[1:])
-        if isinstance(out, bytes):
+        if isinstance(out, tuple):
+            await u.message.reply_document(io.BytesIO(out[1]), filename=out[0], reply_markup=rk)
+        elif isinstance(out, bytes):
             await u.message.reply_photo(io.BytesIO(out), reply_markup=rk)
         else:
             await u.message.reply_text(out, reply_markup=rk)
@@ -530,12 +655,4 @@ def run_bot():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(MessageHandler(filters.COMMAND, hnd))
     app.add_handler(MessageHandler(filters.Document.ALL, imp))
-    app.job_queue.run_repeating(poll, interval=EVERY, first=5)
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "once":
-        once()
-    else:
-        run_bot()
+    app.job_queue.run_repeat
