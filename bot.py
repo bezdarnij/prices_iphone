@@ -655,4 +655,12 @@ def run_bot():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(MessageHandler(filters.COMMAND, hnd))
     app.add_handler(MessageHandler(filters.Document.ALL, imp))
-    app.job_queue.run_repeat
+    app.job_queue.run_repeating(poll, interval=EVERY, first=5)
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "once":
+        once()
+    else:
+        run_bot()
